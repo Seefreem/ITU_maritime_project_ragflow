@@ -13,6 +13,15 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 #
+"""
+This code creates and configures the main Quart web app for RAGFlow.
+1. Create the Quart app
+2. Configure auth, sessions, CORS, JSON, timeouts
+3. Dynamically load API route files
+4. Define error handling and DB cleanup
+
+"""
+
 import logging
 import os
 import sys
@@ -78,10 +87,8 @@ app.config["BODY_TIMEOUT"] = int(os.environ.get("QUART_BODY_TIMEOUT", 600))
 app.config["SESSION_PERMANENT"] = False
 app.config["SESSION_TYPE"] = "redis"
 app.config["SESSION_REDIS"] = settings.decrypt_database_config(name="redis")
-app.config["MAX_CONTENT_LENGTH"] = int(
-    os.environ.get("MAX_CONTENT_LENGTH", 1024 * 1024 * 1024)
-)
-app.config['SECRET_KEY'] = settings.get_secret_key()
+app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_CONTENT_LENGTH", 1024 * 1024 * 1024))
+app.config["SECRET_KEY"] = settings.get_secret_key()
 app.secret_key = settings.get_secret_key()
 commands.register_commands(app)
 
@@ -148,7 +155,7 @@ def _load_user(auth_types=None):
     auth_types = _normalize_auth_types(auth_types)
     if getattr(g, "user", None) and (not explicit_auth_types or getattr(g, "auth_type", None) in auth_types):
         return g.user
-    
+
     # No Authorization header, try to load user from session cookie if JWT auth is allowed
     authorization = request.headers.get("Authorization")
     if not authorization:
@@ -178,10 +185,10 @@ def _load_user(auth_types=None):
                     g.auth_type = AUTH_BETA
                     g.user = user[0]
                     return user[0]
-            g.auth_error_message = 'Authentication error: API key is invalid! '
+            g.auth_error_message = "Authentication error: API key is invalid! "
         except Exception as e_beta:
             logging.warning(f"load_user from beta token got exception {e_beta}")
-            g.auth_error_message = 'Authentication error: API key is invalid!'
+            g.auth_error_message = "Authentication error: API key is invalid!"
 
     # Try JWT decoding
     if AUTH_JWT in auth_types:
@@ -340,6 +347,11 @@ def logout_user():
 
 
 def search_pages_path(page_path):
+    """
+    Search for API route files in the given directory.
+    We look for files ending with "_app.py" for regular routes,
+    and also include files in "sdk" and "restful_apis" subdirectories for better organization.
+    """
     app_path_list = [path for path in page_path.glob("*_app.py") if not path.name.startswith(".")]
     api_path_list = [path for path in page_path.glob("*sdk/*.py") if not path.name.startswith(".")]
     app_path_list.extend(api_path_list)
@@ -349,6 +361,13 @@ def search_pages_path(page_path):
 
 
 def register_page(page_path):
+    """
+    Dynamically load an API route file and register its Blueprint with the main app.
+    The URL prefix is determined by the file path, with special handling for "restful_apis" to include the API version in the prefix.
+     For example:
+    - api/apps/user_app.py -> /v1/user
+    - api/apps/restful_apis/chat_api.py -> /api/v1/chat_api
+    """
     path = f"{page_path}"
 
     page_name = page_path.stem.removesuffix("_app")

@@ -13,10 +13,24 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 #
+"""
+When you run this file, it starts the RAGFlow API server.
+1. Print startup message
+2. Set environment variables
+3. Load settings and configs
+4. Initialize database tables
+5. Initialize default web data
+6. Optionally create superuser
+7. Load runtime config
+8. Load plugins
+9. Start background threads
+10. Start HTTP server
+"""
 
 print("Start RAGFlow server...")
 
 import time
+
 start_ts = time.time()
 
 import os
@@ -46,11 +60,15 @@ from common.log_utils import init_root_logger
 from agent.plugin import GlobalPluginManager
 from rag.utils.redis_conn import RedisDistributedLock
 
-stop_event = threading.Event()
+stop_event = threading.Event()  # A shared signal used to tell background threads:
 
-RAGFLOW_DEBUGPY_LISTEN = int(os.environ.get('RAGFLOW_DEBUGPY_LISTEN', "0"))
+RAGFLOW_DEBUGPY_LISTEN = int(os.environ.get("RAGFLOW_DEBUGPY_LISTEN", "0"))
+
 
 def update_progress():
+    """
+    Update DocumentService.update_progress() every 6 seconds, to update the progress of document processing tasks in the database.
+    """
     lock_value = str(uuid.uuid4())
     redis_lock = RedisDistributedLock("update_progress", lock_value=lock_value, timeout=60)
     logging.info(f"update_progress lock_value: {lock_value}")
@@ -68,14 +86,19 @@ def update_progress():
                 logging.exception("update_progress exception")
             stop_event.wait(6)
 
+
 def signal_handler(sig, frame):
+    """
+    Handle interrupt signals (like Ctrl+C) to gracefully shut down the server and background threads.
+    """
     logging.info("Received interrupt signal, shutting down...")
     shutdown_all_mcp_sessions()
     stop_event.set()
     stop_event.wait(1)
     sys.exit(0)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     faulthandler.enable()
     init_root_logger("ragflow_server")
     logging.info(r"""
@@ -86,12 +109,8 @@ if __name__ == '__main__':
     /_/ |_|/_/  |_|\____//_/    /_/ \____/ |__/|__/
 
     """)
-    logging.info(
-        f'RAGFlow version: {get_ragflow_version()}'
-    )
-    logging.info(
-        f'project base: {get_project_base_directory()}'
-    )
+    logging.info(f"RAGFlow version: {get_ragflow_version()}")
+    logging.info(f"project base: {get_project_base_directory()}")
     show_configs()
     settings.init_settings()
     settings.print_rag_settings()
@@ -99,6 +118,7 @@ if __name__ == '__main__':
     if RAGFLOW_DEBUGPY_LISTEN > 0:
         logging.info(f"debugpy listen on {RAGFLOW_DEBUGPY_LISTEN}")
         import debugpy
+
         debugpy.listen(("0.0.0.0", RAGFLOW_DEBUGPY_LISTEN))
 
     # init db
@@ -108,15 +128,9 @@ if __name__ == '__main__':
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--version", default=False, help="RAGFlow version", action="store_true"
-    )
-    parser.add_argument(
-        "--debug", default=False, help="debug mode", action="store_true"
-    )
-    parser.add_argument(
-        "--init-superuser", default=False, help="init superuser", action="store_true"
-    )
+    parser.add_argument("--version", default=False, help="RAGFlow version", action="store_true")
+    parser.add_argument("--debug", default=False, help="debug mode", action="store_true")
+    parser.add_argument("--init-superuser", default=False, help="init superuser", action="store_true")
     args = parser.parse_args()
     if args.version:
         print(get_ragflow_version())
@@ -144,6 +158,7 @@ if __name__ == '__main__':
     def start_chat_channels():
         try:
             from api.channels.bootstrap import start_channel_server
+
             logging.info("Starting chat channel server thread")
             t = threading.Thread(
                 target=start_channel_server,

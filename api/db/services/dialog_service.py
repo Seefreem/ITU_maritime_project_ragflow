@@ -13,6 +13,43 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 #
+"""
+This file is the core chat/RAG logic.
+normal chat
+or
+RAG chat over knowledge bases
+or
+SQL-based retrieval
+or
+web search
+or
+mindmap generation
+
+A Dialog means a chat app:
+    name
+    prompt
+    LLM model
+    knowledge bases
+    retrieval settings
+    reranker
+    TTS option
+
+- async_chat()
+This is the most important function.
+It handles a full chat answer.
+
+- use_sql()
+Special path for structured data.
+It asks the LLM to generate SQL from the user question, then runs SQL against the document index.
+
+- async_ask()
+Simpler RAG function used by the Search App endpoint.
+
+- async_chat_solo()
+Used when there is no knowledge base.
+
+"""
+
 import asyncio
 import logging
 import re
@@ -52,6 +89,7 @@ from rag.utils.tavily_conn import Tavily
 from rag.utils.tts_cache import synthesize_with_cache
 from common.string_utils import remove_redundant_spaces
 from common import settings
+
 
 def _chunk_kb_id_for_doc(row_dict, kb_ids, doc_id):
     if len(kb_ids or []) == 1:
@@ -105,6 +143,7 @@ async def _hydrate_chunk_vectors(retriever, chunks, tenant_ids, kb_ids):
         if cid and cid in vectors:
             ck["vector"] = vectors[cid]
 
+
 def _normalize_internet_flag(value):
     if isinstance(value, bool):
         return value
@@ -132,7 +171,6 @@ def _resolve_reference_metadata(config, request_payload=None):
 
 def _enrich_chunks_with_document_metadata(chunks, metadata_fields=None):
     enrich_chunks_with_document_metadata(chunks, metadata_fields)
-
 
 
 class DialogService(CommonService):
@@ -539,9 +577,39 @@ def repair_bad_citation_formats(answer: str, kbinfos: dict, idx: set):
 
 
 async def async_chat(dialog, messages, stream=True, **kwargs):
+    """
+    This is the main async chat function that handles a conversation turn.
+    It takes the dialog configuration, message history, and other parameters to generate a response.
+    The function supports both streaming and non-streaming modes.
+        1. Check if this is normal chat or RAG chat
+        2. Load LLM / embedding / rerank models
+        3. Refine multi-turn question if needed
+        4. Retrieve relevant chunks from knowledge bases
+        5. Optionally use web search
+        6. Optionally use knowledge graph retrieval
+        7. Build final prompt with retrieved knowledge
+        8. Ask the LLM
+        9. Stream answer chunks
+        10. Add citations/references
+        11. Return final answer metadata
+
+    """
     logging.debug("Begin async_chat")
     assert messages[-1]["role"] == "user", "The last content of this conversation is not from user."
     session_id = kwargs.get("session_id")
+    debug_pipeline_enabled = bool(kwargs.get("debug_pipeline"))
+    debug_pipeline = (
+        {
+            "user_input": messages[-1].get("content", ""),
+            "prompt_rewriting": {"skipped": True},
+            "rag_query": "",
+            "retrieved_documents": [],
+            "generation_input": {},
+            "generation_output": "",
+        }
+        if debug_pipeline_enabled
+        else None
+    )
     use_web_search = _should_use_web_search(dialog.prompt_config, kwargs.get("internet"))
     logging.debug("web_search kb=%s tavily=%s internet=%r enabled=%s", bool(dialog.kb_ids), bool(dialog.prompt_config.get("tavily_api_key")), kwargs.get("internet"), use_web_search)
     if not dialog.kb_ids and not use_web_search:
@@ -549,6 +617,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             yield ans
         return
 
+    # 1. Load models
     chat_start_ts = timer()
     if dialog.llm_id:
         llm_types = get_model_type_by_name(dialog.tenant_id, dialog.llm_id)
@@ -564,6 +633,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
 
     check_llm_ts = timer()
 
+    # Set up Langfuse tracing if keys are available for this tenant
     langfuse_tracer = None
     langfuse_generation = None
     trace_context = {}
@@ -586,6 +656,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
         chat_mdl.bind_tools(toolcall_session, tools)
     bind_models_ts = timer()
 
+    # 2. Initialize retriever
     retriever = settings.retriever
     questions = [m["content"] for m in messages if m["role"] == "user"][-3:]
     attachments = None
@@ -602,7 +673,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
         else:
             text_attachments, image_files = split_file_attachments(messages[-1]["files"], raw=True)
         attachments_ = "\n\n".join(text_attachments)
-
+    # If there are attachments in the latest user message, append them to the question for retrieval and LLM input
     prompt_config = dialog.prompt_config
     include_reference_metadata, metadata_fields = _resolve_reference_metadata(prompt_config, request_payload=kwargs)
     field_map = KnowledgebaseService.get_field_map(dialog.kb_ids)
@@ -616,8 +687,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             if include_reference_metadata and ans.get("reference", {}).get("chunks"):
                 if len(dialog.kb_ids) != 1 and any(not c.get("kb_id") for c in ans["reference"]["chunks"]):
                     logging.warning(
-                        "Skipping some _enrich_chunks_with_document_metadata results because "
-                        "dialog.kb_ids has %d entries and use_sql returned chunks without kb_id.",
+                        "Skipping some _enrich_chunks_with_document_metadata results because dialog.kb_ids has %d entries and use_sql returned chunks without kb_id.",
                         len(dialog.kb_ids),
                     )
                 _enrich_chunks_with_document_metadata(ans["reference"]["chunks"], metadata_fields)
@@ -626,6 +696,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
         else:
             logging.debug("SQL failed or returned no results, falling back to vector search")
 
+    # Resolve user defined parameter keys
     param_keys = [p["key"] for p in prompt_config.get("parameters", [])]
     if dialog.kb_ids and "knowledge" not in param_keys and "{knowledge}" in prompt_config.get("system", ""):
         logging.warning("prompt_config['parameters'] is missing 'knowledge' entry despite kb_ids being set; auto-fixing.")
@@ -641,8 +712,14 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
         if p["key"] not in kwargs:
             prompt_config["system"] = prompt_config["system"].replace("{%s}" % p["key"], " ")
 
+    # If there are multiple user messages, optionally refine them into a single question for better retrieval
     if len(questions) > 1 and prompt_config.get("refine_multiturn"):
-        questions = [await full_question(dialog.tenant_id, dialog.llm_id, messages)]
+        if debug_pipeline_enabled:
+            rewritten_question, rewrite_trace = await full_question(dialog.tenant_id, dialog.llm_id, messages, chat_mdl=chat_mdl, return_trace=True)
+            debug_pipeline["prompt_rewriting"] = {"skipped": False, **rewrite_trace}
+            questions = [rewritten_question]
+        else:
+            questions = [await full_question(dialog.tenant_id, dialog.llm_id, messages)]
     else:
         questions = questions[-1:]
 
@@ -663,15 +740,18 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
     if prompt_config.get("keyword", False):
         questions[-1] = questions[-1] + "," + await keyword_extraction(chat_mdl, questions[-1])
     refine_question_ts = timer()
+    if debug_pipeline_enabled:
+        debug_pipeline["rag_query"] = " ".join(questions)
 
     thought = ""
     kbinfos = {"total": 0, "chunks": [], "doc_aggs": []}
     knowledges = []
-
+    # 3. Retrieval
     if "knowledge" in param_keys:
         logging.debug("Proceeding with retrieval")
         tenant_ids = list(set([kb.tenant_id for kb in kbs]))
         knowledges = []
+        # Optionally use DeepResearcher for iterative retrieval + reasoning with streaming updates
         if prompt_config.get("reasoning", False) or kwargs.get("reasoning"):
             reasoner = DeepResearcher(
                 chat_mdl,
@@ -708,9 +788,9 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
                     yield {"answer": msg, "reference": {}, "audio_binary": None, "final": False}
 
             await task
-
+        # If not using DeepResearcher, do a single-pass retrieval with optional web search and KG retrieval
         else:
-            if embd_mdl:
+            if embd_mdl:  # RAG
                 kbinfos = await retriever.retrieval(
                     " ".join(questions),
                     embd_mdl,
@@ -731,14 +811,16 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
                     if cks:
                         kbinfos["chunks"] = cks
                 kbinfos["chunks"] = retriever.retrieval_by_children(kbinfos["chunks"], tenant_ids)
-            if use_web_search:
+            if use_web_search:  # Web search with Tavily
                 tav = Tavily(prompt_config["tavily_api_key"])
                 tav_res = tav.retrieve_chunks(" ".join(questions))
                 kbinfos["chunks"].extend(tav_res["chunks"])
                 kbinfos["doc_aggs"].extend(tav_res["doc_aggs"])
-            if prompt_config.get("use_kg"):
+            if prompt_config.get("use_kg"):  # Knowledge Graoph retrieval
                 default_chat_model = get_tenant_default_model_by_type(dialog.tenant_id, LLMType.CHAT)
-                ck = await settings.kg_retriever.retrieval(" ".join(questions), tenant_ids, dialog.kb_ids, embd_mdl, LLMBundle(dialog.tenant_id, default_chat_model, trace_context=trace_context, langfuse_session_id=session_id))
+                ck = await settings.kg_retriever.retrieval(
+                    " ".join(questions), tenant_ids, dialog.kb_ids, embd_mdl, LLMBundle(dialog.tenant_id, default_chat_model, trace_context=trace_context, langfuse_session_id=session_id)
+                )
                 if ck["content_with_weight"]:
                     kbinfos["chunks"].insert(0, ck)
 
@@ -749,6 +831,30 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             metadata_fields,
         )
         _enrich_chunks_with_document_metadata(kbinfos.get("chunks", []), metadata_fields)
+    if debug_pipeline_enabled:
+        chunks_by_doc = {}
+        for chunk in kbinfos.get("chunks", []):
+            doc_id = chunk.get("doc_id")
+            chunks_by_doc.setdefault(doc_id, []).append(
+                {
+                    "chunk_id": chunk.get("chunk_id") or chunk.get("id"),
+                    "content": remove_redundant_spaces(chunk.get("content_with_weight") or chunk.get("content") or "")[:500],
+                    "similarity": chunk.get("similarity"),
+                    "vector_similarity": chunk.get("vector_similarity"),
+                    "term_similarity": chunk.get("term_similarity"),
+                    "metadata": chunk.get("metadata") or chunk.get("meta_fields") or {},
+                }
+            )
+        debug_pipeline["retrieved_documents"] = [
+            {
+                "doc_id": doc.get("doc_id"),
+                "doc_name": doc.get("doc_name") or doc.get("name"),
+                "count": doc.get("count"),
+                "metadata": doc.get("metadata") or doc.get("meta_fields") or {},
+                "chunks": chunks_by_doc.get(doc.get("doc_id"), []),
+            }
+            for doc in kbinfos.get("doc_aggs", [])
+        ]
 
     knowledges = kb_prompt(kbinfos, max_tokens)
     logging.debug("{}->{}".format(" ".join(questions), "\n->".join(knowledges)))
@@ -775,6 +881,12 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
 
     if "max_tokens" in gen_conf:
         gen_conf["max_tokens"] = min(gen_conf["max_tokens"], max_tokens - used_token_count)
+    if debug_pipeline_enabled:
+        debug_pipeline["generation_input"] = {
+            "system": prompt + prompt4citation,
+            "messages": msg[1:],
+            "generation_config": deepcopy(gen_conf),
+        }
 
     async def decorate_answer(answer):
         nonlocal embd_mdl, prompt_config, knowledges, kwargs, kbinfos, prompt, retrieval_ts, questions, langfuse_generation
@@ -864,6 +976,11 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             langfuse_generation.end()
 
         return {"answer": think + answer, "reference": refs, "prompt": re.sub(r"\n", "  \n", prompt), "created_at": time.time()}
+        # result = {"answer": think + answer, "reference": refs, "prompt": re.sub(r"\n", "  \n", prompt), "created_at": time.time()}
+        # if debug_pipeline_enabled:
+        #     debug_pipeline["generation_output"] = think + answer
+        #     result["debug_pipeline"] = debug_pipeline
+        # return result
 
     if langfuse_tracer:
         try:
@@ -884,6 +1001,7 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
             langfuse_tracer = None
             langfuse_generation = None
 
+    # 4. Generate answer with streaming or non-streaming LLM call
     if stream:
         if llm_model_config["model_type"] == "chat":
             stream_iter = chat_mdl.async_chat_streamly_delta(prompt + prompt4citation, msg[1:], gen_conf)
@@ -898,6 +1016,8 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
                 continue
             yield {"answer": value, "reference": {}, "audio_binary": tts(tts_mdl, value), "final": False}
         full_answer = last_state.full_text if last_state else ""
+        if debug_pipeline_enabled:
+            debug_pipeline["generation_output"] = full_answer
         if full_answer:
             final = await decorate_answer(_extract_visible_answer(thought + full_answer))
             final["final"] = True
@@ -910,6 +1030,8 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
         else:
             answer = await chat_mdl.async_chat(prompt + prompt4citation, msg[1:], gen_conf, images=image_files)
         user_content = msg[-1].get("content", "[content not available]")
+        if debug_pipeline_enabled:
+            debug_pipeline["generation_output"] = answer
         logging.debug("User: {}|Assistant: {}".format(user_content, answer))
         res = await decorate_answer(answer)
         res["audio_binary"] = tts(tts_mdl, answer)
@@ -1647,8 +1769,7 @@ async def async_ask(question, kb_ids, tenant_id, chat_llm_name=None, search_conf
     except TypeError:
         full_text_weight = None
     logger.debug(
-        "Search async_ask retrieval weight: search_id=%s tenant_id=%s kb_count=%s "
-        "vector_similarity_weight=%s full_text_weight=%s",
+        "Search async_ask retrieval weight: search_id=%s tenant_id=%s kb_count=%s vector_similarity_weight=%s full_text_weight=%s",
         search_id,
         tenant_id,
         len(kb_ids),
