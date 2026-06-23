@@ -130,8 +130,8 @@ def print_turn(question, data):
 
     section("Query For RAG", debug.get("rag_query"))
     section("Retrieved Document Metadata", debug.get("retrieved_documents"))
-    section("Text Generation LLM Input", debug.get("generation_input") or data.get("prompt"))
-    section("Generated Text", debug.get("generation_output") or data.get("answer"))
+    section("Text Generation LLM Input", debug.get("generation_input"))
+    section("Generated Text", debug.get("generation_output"))
 
     if data.get("session_id"):
         print(f"\nSession ID: {data['session_id']}")

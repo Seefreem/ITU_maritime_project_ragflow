@@ -1016,10 +1016,11 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
                 continue
             yield {"answer": value, "reference": {}, "audio_binary": tts(tts_mdl, value), "final": False}
         full_answer = last_state.full_text if last_state else ""
-        if debug_pipeline_enabled:
-            debug_pipeline["generation_output"] = full_answer
         if full_answer:
             final = await decorate_answer(_extract_visible_answer(thought + full_answer))
+            if debug_pipeline_enabled:
+                debug_pipeline["generation_output"] = full_answer
+                final["debug_pipeline"] = debug_pipeline
             final["final"] = True
             final["audio_binary"] = None
             final["answer"] = ""
@@ -1030,10 +1031,11 @@ async def async_chat(dialog, messages, stream=True, **kwargs):
         else:
             answer = await chat_mdl.async_chat(prompt + prompt4citation, msg[1:], gen_conf, images=image_files)
         user_content = msg[-1].get("content", "[content not available]")
-        if debug_pipeline_enabled:
-            debug_pipeline["generation_output"] = answer
         logging.debug("User: {}|Assistant: {}".format(user_content, answer))
         res = await decorate_answer(answer)
+        if debug_pipeline_enabled:
+            debug_pipeline["generation_output"] = answer
+            res["debug_pipeline"] = debug_pipeline
         res["audio_binary"] = tts(tts_mdl, answer)
         yield res
 

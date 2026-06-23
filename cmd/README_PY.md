@@ -41,5 +41,5 @@ First of all, you need to configure the chat via:
     cmd/ragflow_chat_cli_config.json
 
 ```bash
-python -m py_compile cmd/ragflow_chat_cli.py
+python cmd/ragflow_chat_cli.py
 ```
